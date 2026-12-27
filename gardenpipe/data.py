@@ -185,8 +185,9 @@ def _time_step_ns(dtype: pl.DataType) -> int:
     return 1
 
 
-def _epoch_ns(col: str) -> pl.Expr:
-    return pl.col(col).cast(pl.Datetime("ns")).dt.epoch("ns")
+def _epoch_ns(col: str | pl.Expr) -> pl.Expr:
+    expr = pl.col(col) if isinstance(col, str) else col
+    return expr.cast(pl.Datetime("ns")).dt.epoch("ns")
 
 
 def _time_span(lf: pl.LazyFrame, time: str, after: int | None, last: int) -> pl.Expr:
@@ -226,16 +227,23 @@ def _time_chunks(
     in front of it, a filter would stop the slice from going straight to its
     place in the file, and each chunk would read from the start.
     """
-    columns = [_epoch_ns(time).alias("t")]
-    if keep is not None:
-        columns.append(keep.alias("keep"))
+    if keep is None:
+        columns = [_epoch_ns(time).alias("t")]
+        selected = None
+    else:
+        # An excluded label's timestamps need not be convertible to epoch ns.
+        columns = [pl.col(time).alias("t"), keep.alias("keep")]
+        selected = _epoch_ns(pl.col("t").filter(pl.col("keep")))
     offset = 0
     while True:
-        rows = scan().select(columns).slice(offset, chunk_size).collect(engine=engine)
+        rows = scan().slice(offset, chunk_size).select(columns).collect(engine=engine)
         if rows.is_empty():
             return
+        # Advance by the raw slice even when the filter drops every row.
         offset += rows.height
-        yield rows.get_column("t") if keep is None else rows.filter("keep").get_column("t")
+        if selected is not None:
+            rows = rows.select(selected)
+        yield rows.get_column("t")
 
 
 def _time_windows(

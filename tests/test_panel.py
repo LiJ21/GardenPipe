@@ -250,6 +250,28 @@ class SharedFileTest(unittest.TestCase):
     def labels(self, date: str) -> list[str]:
         return scan_labels(self.loader, [date], "label")
 
+    def test_window_times_only_cast_selected_labels(self) -> None:
+        # B's last timestamp overflows datetime[ns]. With two rows per slice
+        # the first slice is mixed, the second is all B, and A resumes after it.
+        df = pl.DataFrame(
+            {
+                "time": pl.Series([0, 1, 2, 3, 4, 5, 6, 2**63], dtype=pl.UInt64),
+                "label": ["A", "B", "B", "B", "A", "A", "A", "B"],
+                "x": range(8),
+            }
+        )
+        path = Path(self._tmp.name) / "mixed.parquet"
+        df.write_parquet(path, row_group_size=2)
+        base = FeatureLoader(path=str(path))
+        loader = MultiSourceLoader(["A"], base, label_col="label", layout="long")
+        expected = df.filter(pl.col("label") == "A")
+        for size in (1, 2, 3, 8):
+            with self.subTest(batch_size=size):
+                assert_same(pl.concat(collect_windows(loader, DATES[0], size)), expected)
+
+        with self.assertRaises(pl.exceptions.InvalidOperationError):
+            collect_windows(replace(loader, sources=["B"]), DATES[0], 2)
+
     def test_long_streams_match_each_label_alone(self) -> None:
         loader = MultiSourceLoader(["A", "B", "C"], self.loader, label_col="label", layout="long")
         for date in DATES[:2]:
